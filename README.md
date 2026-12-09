@@ -272,12 +272,33 @@ werksfeer --cleanup
 # Or specify a path
 werksfeer --cleanup /path/to/worktree
 
+# Also free the worktree's disk space (see below)
+werksfeer --cleanup --purge /path/to/worktree
+
 # Prune current project — drops orphaned DBs and stale allocations
 werksfeer --prune
 
 # Prune all registered projects
 werksfeer --prune-all
 ```
+
+#### Freeing disk space with `--purge`
+
+Plain `--cleanup` never deletes files from the worktree. A worktree with a private PostgreSQL cluster keeps its data directory (often several GB), and its dependency and build directories stay too. Harnesses that archive a worktree without deleting its folder therefore keep all of that on disk.
+
+`werksfeer --cleanup --purge [PATH]` does the normal cleanup and then deletes:
+
+- the private PostgreSQL data directory (`[postgres] data_dir`, default `.pg_data`), once its cluster is stopped;
+- the directories setup shares or copies: `[sync] symlink` and `[sync] copy_dirs`, or their defaults for the project type (for Elixir: `node_modules`, `_build`, `deps`, `priv/static`). Entries in `[sync] skip` are left alone.
+
+It is careful about what it removes:
+
+- It refuses the main checkout and changes nothing there. Only linked worktrees can be purged.
+- A symlink is unlinked, never followed, so a `node_modules` shared with the main checkout stays intact. A symlinked data directory is refused.
+- A directory that holds tracked files is kept, as is anything outside the worktree.
+- Source files, `.envrc` and other configuration are not touched.
+
+Run `werksfeer` in the worktree to rebuild everything. If a purged worktree is used again without that, `werksfeer exec` (and `werksfeer services start`) restores the database from the pinned snapshot or a cached template, like setup does for a new worktree, and asks you to run `werksfeer` for the dependency and build directories and pending migrations. Without a snapshot or template it stops with an error that tells you to run `werksfeer`, instead of starting an empty cluster.
 
 ## Supported project types
 
@@ -398,6 +419,8 @@ seeded templates. Re-run the command to refresh it; the previous snapshot is
 replaced only after the new one is complete.
 
 `werksfeer --cleanup` stops configured services before releasing allocations.
+It keeps the data directory; add `--purge` to delete it as well (see
+[Freeing disk space with `--purge`](#freeing-disk-space-with---purge)).
 Set `WERKSFEER_POSTGRES=false` to opt out for one process, or `true` to run the
 configured service from a main checkout.
 
@@ -617,6 +640,11 @@ Private PostgreSQL processes must be stopped before their checkout is removed,
 because their control files live in that checkout. Configure
 `werksfeer --cleanup` as the harness teardown/archive command. Paseo,
 Conductor, and other harnesses with lifecycle hooks can all use the same command.
+A harness that archives worktrees without deleting their folders (T3 Code, for
+example) can use `werksfeer --cleanup --purge` instead, so an archived worktree
+no longer holds a PostgreSQL cluster and build output on disk. Reopening such a
+worktree restores the database on the first `werksfeer exec`; see
+[Freeing disk space with `--purge`](#freeing-disk-space-with---purge).
 `--prune` remains the recovery path for shared-server clones and stale
 port/Redis allocations.
 
