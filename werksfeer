@@ -2745,6 +2745,62 @@ $copy_dirs
 EOF_PURGE_DIRS
 }
 
+# Purge the linked worktrees of the current project that were not used for
+# $1 days. Unlike a cleanup this keeps the worktree's port and databases on a
+# shared server, so an idle worktree can simply be used again.
+#
+# "Used" is what werksfeer can see without knowing the harness: a checkout,
+# commit or index update in the worktree, or its private cluster being stopped,
+# within those days. A worktree whose cluster is running is always in use.
+purge_idle_worktrees() {
+  local days="$1"
+  case "$days" in
+    ""|*[!0-9]*)
+      log_error "--purge-idle takes a number of days, got: $days"
+      return 1
+      ;;
+  esac
+  if ! is_git_repo; then
+    log_error "Not in a git repository"
+    return 1
+  fi
+
+  local current_root main_path
+  current_root="$(cd "$(current_project_root)" && pwd -P)"
+  main_path="$(get_main_worktree_path)"
+  load_main_configuration "$main_path" || return 1
+
+  log_step "Purging worktrees of $(basename "$main_path") idle for $days days or more"
+
+  local wt_line wt_path git_dir data_directory
+  while IFS= read -r wt_line; do
+    case "$wt_line" in
+      "worktree "*) wt_path="${wt_line#worktree }" ;;
+      *) continue ;;
+    esac
+    # The main checkout is never purged, and the worktree this runs from is in use.
+    [ -f "$wt_path/.git" ] || continue
+    [ "$wt_path" != "$current_root" ] || continue
+
+    git_dir="$(git -C "$wt_path" rev-parse --git-dir)"
+    data_directory="$(postgres_data_directory "$wt_path")"
+    if [ -f "$data_directory/postmaster.pid" ]; then
+      log_info "Keeping $(basename "$wt_path"): its PostgreSQL cluster is running"
+      continue
+    fi
+    if [ -n "$(find "$git_dir/logs/HEAD" "$git_dir/index" "$data_directory/global/pg_control" -mtime "-$days" 2>/dev/null)" ]; then
+      log_info "Keeping $(basename "$wt_path"): used in the last $days days"
+      continue
+    fi
+
+    # A separate process, so one worktree that cannot be purged does not stop the rest.
+    "${WERKSFEER_SCRIPT_DIR}/werksfeer" --purge "$wt_path" </dev/null ||
+      log_warn "Could not purge $wt_path"
+  done <<EOF_WORKTREES
+$(git worktree list --porcelain)
+EOF_WORKTREES
+}
+
 # ---------------------------------------------------------------------------
 # Prune
 # ---------------------------------------------------------------------------
@@ -3120,6 +3176,10 @@ Usage:
   werksfeer --cleanup --purge [PATH]
                              Also delete the worktree's private PostgreSQL data and its
                              dependency/build directories; run werksfeer to rebuild them
+  werksfeer --purge [PATH]   Delete those directories without the cleanup: the worktree keeps
+                             its port and databases (its services must be stopped)
+  werksfeer --purge-idle [DAYS]
+                             Purge the worktrees of this project not used for DAYS days (default 14)
   werksfeer --prune          Drop orphaned worktree databases for current project
   werksfeer --prune-all      Drop orphaned worktree databases for all registered projects
   werksfeer --version        Print version
@@ -3285,6 +3345,15 @@ main() {
       if [ "$purge" = true ]; then
         purge_worktree "$cleanup_path"
       fi
+      ;;
+    --purge)
+      shift
+      refuse_purge_of_main_checkout "${1:-$(pwd)}" || return 1
+      purge_worktree "${1:-$(pwd)}"
+      ;;
+    --purge-idle)
+      shift
+      purge_idle_worktrees "${1:-14}"
       ;;
     --prune)
       prune_current

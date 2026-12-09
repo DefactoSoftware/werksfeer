@@ -275,6 +275,9 @@ werksfeer --cleanup /path/to/worktree
 # Also free the worktree's disk space (see below)
 werksfeer --cleanup --purge /path/to/worktree
 
+# Free the disk space of every worktree not used for 14 days
+werksfeer --purge-idle 14
+
 # Prune current project — drops orphaned DBs and stale allocations
 werksfeer --prune
 
@@ -297,6 +300,10 @@ It is careful about what it removes:
 - A symlink is unlinked, never followed, so a `node_modules` shared with the main checkout stays intact. A symlinked data directory is refused.
 - A directory that holds tracked files is kept, as is anything outside the worktree.
 - Source files, `.envrc` and other configuration are not touched.
+
+`werksfeer --purge [PATH]` deletes the same directories without the cleanup: the worktree keeps its port and, on a shared server, its databases. Its services must be stopped first.
+
+`werksfeer --purge-idle [DAYS]` does that for every linked worktree of the current project that was not used for `DAYS` days (default 14). It needs no harness hook, so it suits a daily cron or launchd job, or a run by hand when the disk fills up. Werksfeer does not know about threads or pull requests, so "used" is what it can see itself: a checkout, commit or index update in the worktree, or its private cluster being stopped, within those days. A worktree whose cluster is running and the worktree the command runs from are always kept. Because a purge only removes what can be rebuilt, a wrong guess costs a setup run, never work. Removing the worktree itself stays the job of git or the harness.
 
 Run `werksfeer` in the worktree to rebuild everything. If a purged worktree is used again without that, `werksfeer exec` (and `werksfeer services start`) restores the database from the pinned snapshot or a cached template, like setup does for a new worktree, and asks you to run `werksfeer` for the dependency and build directories and pending migrations. Without a snapshot or template it stops with an error that tells you to run `werksfeer`, instead of starting an empty cluster.
 
@@ -643,7 +650,9 @@ Conductor, and other harnesses with lifecycle hooks can all use the same command
 A harness that archives worktrees without deleting their folders (T3 Code, for
 example) can use `werksfeer --cleanup --purge` instead, so an archived worktree
 no longer holds a PostgreSQL cluster and build output on disk. Reopening such a
-worktree restores the database on the first `werksfeer exec`; see
+worktree restores the database on the first `werksfeer exec`. Where the harness
+runs no teardown at all, `werksfeer --purge-idle` frees the same space on a
+schedule; see
 [Freeing disk space with `--purge`](#freeing-disk-space-with---purge).
 `--prune` remains the recovery path for shared-server clones and stale
 port/Redis allocations.
