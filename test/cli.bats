@@ -727,6 +727,125 @@ EOF_FEATURE_CONFIG
   [[ "$output" == *"pinned_snapshot="$'\n'* ]]
 }
 
+@test "plain cleanup stops the private cluster and deletes nothing" {
+  command -v pg_config >/dev/null 2>&1 || skip "PostgreSQL is not installed"
+  mkdir -p "${WORKTREE_ONE}/_build" "${WORKTREE_ONE}/deps" "${WORKTREE_ONE}/node_modules"
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" services start"
+  [ "$status" -eq 0 ]
+
+  run bash -c "cd \"$MAIN_REPO\" && \"$WERKSFEER\" --cleanup \"$WORKTREE_ONE\""
+  [ "$status" -eq 0 ]
+  [ -f "${WORKTREE_ONE}/.pg_data/PG_VERSION" ]
+  [ ! -e "${WORKTREE_ONE}/.pg_data/postmaster.pid" ]
+  [ -d "${WORKTREE_ONE}/_build" ]
+  [ -d "${WORKTREE_ONE}/deps" ]
+  [ -d "${WORKTREE_ONE}/node_modules" ]
+}
+
+@test "cleanup --purge deletes the private cluster and the build directories" {
+  command -v pg_config >/dev/null 2>&1 || skip "PostgreSQL is not installed"
+  cat > "${MAIN_REPO}/.worktree.local.toml" <<'EOF_CONFIG'
+[postgres]
+data_dir = "tmp/cluster"
+EOF_CONFIG
+  mkdir -p "${WORKTREE_ONE}/_build/dev" "${WORKTREE_ONE}/deps/example" "${WORKTREE_ONE}/node_modules/example" "${WORKTREE_ONE}/tmp"
+  printf '/tmp\n' >> "$(git -C "$WORKTREE_ONE" rev-parse --git-common-dir)/info/exclude"
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" services start"
+  [ "$status" -eq 0 ]
+  [ -f "${WORKTREE_ONE}/tmp/cluster/PG_VERSION" ]
+
+  # The flag works on either side of the path.
+  run bash -c "cd \"$MAIN_REPO\" && \"$WERKSFEER\" --cleanup \"$WORKTREE_ONE\" --purge"
+  [ "$status" -eq 0 ]
+  [ ! -e "${WORKTREE_ONE}/tmp/cluster" ]
+  [ ! -e "${WORKTREE_ONE}/_build" ]
+  [ ! -e "${WORKTREE_ONE}/deps" ]
+  [ ! -e "${WORKTREE_ONE}/node_modules" ]
+  [ -f "${WORKTREE_ONE}/mix.exs" ]
+  # The worktree itself stays, and the purge leaves nothing for git to report.
+  [ -z "$(git -C "$WORKTREE_ONE" status --porcelain)" ]
+}
+
+@test "cleanup --purge unlinks symlinked directories and keeps their targets" {
+  outside="${TEST_ROOT}/outside"
+  mkdir -p "${MAIN_REPO}/node_modules/example" "${outside}/build" "${outside}/priv/static" "${outside}/cluster"
+  printf 'package\n' > "${MAIN_REPO}/node_modules/example/value"
+  printf 'build\n' > "${outside}/build/value"
+  printf 'asset\n' > "${outside}/priv/static/app.js"
+  printf '16\n' > "${outside}/cluster/PG_VERSION"
+  ln -s "${MAIN_REPO}/node_modules" "${WORKTREE_ONE}/node_modules"
+  ln -s "${outside}/build" "${WORKTREE_ONE}/_build"
+  # priv/static is a real directory, but only behind a symlinked parent.
+  ln -s "${outside}/priv" "${WORKTREE_ONE}/priv"
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" --cleanup --purge"
+  [ "$status" -eq 0 ]
+  [ ! -L "${WORKTREE_ONE}/node_modules" ]
+  [ ! -L "${WORKTREE_ONE}/_build" ]
+  [ "$(cat "${MAIN_REPO}/node_modules/example/value")" = "package" ]
+  [ "$(cat "${outside}/build/value")" = "build" ]
+  [ "$(cat "${outside}/priv/static/app.js")" = "asset" ]
+  [[ "$output" == *"Not purging priv/static: it is reached through a symlink"* ]]
+
+  # A symlinked data directory is refused: neither the link nor its target goes.
+  ln -s "${outside}/cluster" "${WORKTREE_ONE}/.pg_data"
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" --cleanup --purge"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Refusing to use symlinked PostgreSQL data directory"* ]]
+  [ -L "${WORKTREE_ONE}/.pg_data" ]
+  [ -f "${outside}/cluster/PG_VERSION" ]
+}
+
+@test "cleanup --purge keeps tracked files, skipped directories and paths outside the worktree" {
+  sibling="${TEST_ROOT}/worktrees/sibling"
+  mkdir -p "$sibling" "${MAIN_REPO}/priv/static"
+  printf 'keep\n' > "${sibling}/value"
+  printf 'tracked\n' > "${MAIN_REPO}/priv/static/robots.txt"
+  cat >> "${MAIN_REPO}/.worktree.toml" <<'EOF_CONFIG'
+
+[sync]
+copy_dirs = ["_build", "deps", "priv/static", "../sibling", ".git"]
+skip = ["deps"]
+EOF_CONFIG
+  git -C "$MAIN_REPO" add -f priv/static/robots.txt .worktree.toml
+  git -C "$MAIN_REPO" commit -qm "tracked asset"
+  git -C "$WORKTREE_ONE" checkout -q --detach "$(git -C "$MAIN_REPO" rev-parse HEAD)"
+  mkdir -p "${WORKTREE_ONE}/_build" "${WORKTREE_ONE}/deps"
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" --cleanup --purge"
+  [ "$status" -eq 0 ]
+  [ ! -e "${WORKTREE_ONE}/_build" ]
+  [ -d "${WORKTREE_ONE}/deps" ]
+  [ -f "${WORKTREE_ONE}/priv/static/robots.txt" ]
+  [ -f "${sibling}/value" ]
+  [ -f "${WORKTREE_ONE}/.git" ]
+  [[ "$output" == *"Not purging priv/static: it holds tracked files"* ]]
+  [[ "$output" == *"Not purging ../sibling: not a path inside the worktree"* ]]
+}
+
+@test "cleanup --purge refuses the main checkout" {
+  mkdir -p "${MAIN_REPO}/_build" "${MAIN_REPO}/deps" "${MAIN_REPO}/.pg_data"
+  printf '16\n' > "${MAIN_REPO}/.pg_data/PG_VERSION"
+  mkdir -p "${XDG_DATA_HOME}/werksfeer"
+  printf '%s\texample\t4000\t0\t6379\n' "$MAIN_REPO" > "${XDG_DATA_HOME}/werksfeer/allocations"
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" --cleanup --purge \"$MAIN_REPO\""
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Refusing to purge ${MAIN_REPO}: it is the main checkout"* ]]
+
+  run bash -c "cd \"$MAIN_REPO\" && \"$WERKSFEER\" --cleanup --purge"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"it is the main checkout"* ]]
+
+  [ -d "${MAIN_REPO}/_build" ]
+  [ -d "${MAIN_REPO}/deps" ]
+  [ -f "${MAIN_REPO}/.pg_data/PG_VERSION" ]
+  # A refused purge does not run the cleanup either.
+  [ -s "${XDG_DATA_HOME}/werksfeer/allocations" ]
+}
+
 @test "exact clean revisions reuse isolated worktree caches" {
   mkdir -p \
     "${MAIN_REPO}/_build/dev/lib/example/.mix" \
