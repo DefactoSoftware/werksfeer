@@ -1168,6 +1168,31 @@ werksfeer_service_postgres_cleanup() {
   werksfeer_service_postgres_stop "$1"
 }
 
+# Delete the worktree's cluster to free its disk space. Only a stopped cluster
+# in a real directory owned by the current user is removed.
+werksfeer_service_postgres_purge() {
+  local project_root="$1"
+  local data_directory
+  data_directory="$(postgres_data_directory "$project_root")"
+
+  if [ ! -f "${data_directory}/PG_VERSION" ]; then
+    if [ -e "$data_directory" ] || [ -L "$data_directory" ]; then
+      log_warn "Not removing $data_directory: it is not a PostgreSQL cluster"
+    fi
+    return 0
+  fi
+
+  postgres_load_tools
+  postgres_check_data_directory "$data_directory"
+  if postgres_cluster_running "$data_directory"; then
+    log_error "Refusing to remove $data_directory: its PostgreSQL cluster is still running"
+    return 1
+  fi
+
+  log_info "Removing PostgreSQL data directory $data_directory"
+  rm -rf -- "$data_directory"
+}
+
 werksfeer_service_postgres_status() {
   local project_root="$1"
   local data_directory enabled

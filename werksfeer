@@ -2642,6 +2642,110 @@ EOF_MAINS
 }
 
 # ---------------------------------------------------------------------------
+# Purge
+# ---------------------------------------------------------------------------
+
+# --purge deletes data, so it only ever applies to a linked worktree. This runs
+# before the cleanup, so a refused purge changes nothing at all.
+refuse_purge_of_main_checkout() {
+  local worktree_path
+  worktree_path="$(normalize_path "$1")"
+
+  if [ -d "$worktree_path" ] && (cd "$worktree_path" && is_git_repo) &&
+      ! (cd "$worktree_path" && cd "$(current_project_root)" && is_worktree); then
+    log_error "Refusing to purge $worktree_path: it is the main checkout, not a linked worktree"
+    return 1
+  fi
+}
+
+# Remove one rebuildable directory of a worktree. A symlink is unlinked and
+# never followed, so a directory shared with the main checkout stays intact.
+purge_worktree_dir() {
+  local project_root="$1"
+  local dir="$2"
+  local target="$project_root/$dir"
+
+  # Only a plain path below the worktree: not absolute, no '..', not .git.
+  case "/$dir/" in
+    *//*|*/../*|*/./*|/.git/*)
+      log_warn "Not purging $dir: not a path inside the worktree"
+      return 0
+      ;;
+  esac
+
+  if [ -L "$target" ]; then
+    rm -f -- "$target"
+    log_info "Removed link $dir"
+    return 0
+  fi
+  [ -d "$target" ] || return 0
+
+  # A symlinked parent directory would lead out of the worktree.
+  if [ "$(cd "$(dirname "$target")" && pwd -P)" != "$(dirname "$project_root/$dir")" ]; then
+    log_warn "Not purging $dir: it is reached through a symlink"
+    return 0
+  fi
+  # Setup can rebuild ignored build output, but not files the repository tracks.
+  if [ -n "$(git -C "$project_root" ls-files -- "$dir" | head -1)" ]; then
+    log_warn "Not purging $dir: it holds tracked files"
+    return 0
+  fi
+
+  rm -rf -- "$target"
+  log_info "Removed $dir"
+}
+
+# Free the disk space of a worktree that was cleaned up: its private PostgreSQL
+# cluster and the dependency and build directories that setup shares or copies.
+# Setup (`werksfeer`) rebuilds all of it.
+purge_worktree() {
+  local worktree_path
+  worktree_path="$(normalize_path "$1")"
+
+  if [ ! -d "$worktree_path" ] || ! (cd "$worktree_path" && is_git_repo); then
+    log_info "Nothing to purge: $worktree_path is not an existing worktree"
+    return 0
+  fi
+
+  local project_root main_path
+  project_root="$(cd "$worktree_path" && current_project_root)"
+  project_root="$(cd "$project_root" && pwd -P)"
+  main_path="$(cd "$project_root" && get_main_worktree_path)"
+
+  toml_reset
+  if ! load_project_configuration "$project_root"; then
+    log_warn "Nothing purged: without .worktree.toml werksfeer does not know what it may remove"
+    return 0
+  fi
+
+  log_step "Purging worktree: $(basename "$project_root")"
+
+  if use_private_postgres_cluster; then
+    run_service_action "postgres" "purge" "$project_root"
+  fi
+
+  local project_type symlink_dirs copy_dirs skip_dirs dir
+  project_type="$(detect_project_type "$main_path")"
+  symlink_dirs="$(toml_get_array "sync" "symlink")"
+  [ -z "$symlink_dirs" ] && symlink_dirs="$(default_symlink_dirs "$project_type")"
+  copy_dirs="$(toml_get_array "sync" "copy_dirs")"
+  [ -z "$copy_dirs" ] && copy_dirs="$(default_copy_dirs "$project_type")"
+  skip_dirs="$(toml_get_array "sync" "skip")"
+
+  while IFS= read -r dir; do
+    [ -z "$dir" ] && continue
+    # Setup never creates a skipped directory, so it is not werksfeer's to remove.
+    if [ -n "$skip_dirs" ] && echo "$skip_dirs" | grep -qxF "$dir"; then
+      continue
+    fi
+    purge_worktree_dir "$project_root" "$dir"
+  done <<EOF_PURGE_DIRS
+$symlink_dirs
+$copy_dirs
+EOF_PURGE_DIRS
+}
+
+# ---------------------------------------------------------------------------
 # Prune
 # ---------------------------------------------------------------------------
 
@@ -3013,6 +3117,9 @@ Usage:
   werksfeer cache status    Inspect the managed dependency/build cache
   werksfeer cache clean     Remove the managed dependency/build cache
   werksfeer --cleanup [PATH] Stop services and clean a worktree (defaults to current directory)
+  werksfeer --cleanup --purge [PATH]
+                             Also delete the worktree's private PostgreSQL data and its
+                             dependency/build directories; run werksfeer to rebuild them
   werksfeer --prune          Drop orphaned worktree databases for current project
   werksfeer --prune-all      Drop orphaned worktree databases for all registered projects
   werksfeer --version        Print version
@@ -3162,7 +3269,22 @@ main() {
       ;;
     --cleanup)
       shift
-      cleanup_worktree "${1:-$(pwd)}"
+      local purge=false cleanup_path="" argument
+      for argument in "$@"; do
+        case "$argument" in
+          --purge) purge=true ;;
+          *) cleanup_path="$argument" ;;
+        esac
+      done
+      [ -n "$cleanup_path" ] || cleanup_path="$(pwd)"
+
+      if [ "$purge" = true ]; then
+        refuse_purge_of_main_checkout "$cleanup_path" || return 1
+      fi
+      cleanup_worktree "$cleanup_path"
+      if [ "$purge" = true ]; then
+        purge_worktree "$cleanup_path"
+      fi
       ;;
     --prune)
       prune_current
