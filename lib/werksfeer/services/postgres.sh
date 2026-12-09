@@ -1027,6 +1027,38 @@ unix_socket_permissions = 0700
 POSTGRES_CONFIG
 }
 
+# `--cleanup --purge` leaves this marker in the worktree's git directory, where
+# it does not show up in `git status`. It tells a later start that the cluster
+# is missing because it was purged, not because the worktree is new.
+postgres_purge_marker() {
+  local project_root="$1"
+  (cd "$project_root" && cd "$(git rev-parse --git-dir)" && printf '%s/werksfeer-purged\n' "$(pwd -P)")
+}
+
+# A purged worktree that is opened again gets its cluster back from the pinned
+# snapshot or a cached template, the same way setup hydrates a new worktree.
+# An empty cluster would only make the application fail later on a missing
+# database, so without a snapshot or template the start stops here.
+postgres_restore_purged_cluster() {
+  local project_root="$1"
+  local data_directory="$2"
+  local marker
+  marker="$(postgres_purge_marker "$project_root")"
+  [ -f "$marker" ] || return 0
+
+  if [ ! -f "${data_directory}/PG_VERSION" ]; then
+    postgres_hydrate_from_template "$project_root" "$(detect_project_type "$project_root")"
+    [ -f "${data_directory}/PG_VERSION" ] || {
+      log_error "This worktree was purged and there is no pinned snapshot or cached template to restore its database from"
+      log_error "Run 'werksfeer' in this worktree to set it up again"
+      return 1
+    }
+    log_warn "Restored the purged database. Run 'werksfeer' in this worktree to restore its dependency and build directories and apply pending migrations"
+  fi
+
+  rm -f "$marker"
+}
+
 postgres_cluster_running() {
   local data_directory="$1"
   "$POSTGRES_PG_CTL" status --pgdata="$data_directory" >/dev/null 2>&1
@@ -1049,6 +1081,7 @@ werksfeer_service_postgres_start() {
   postgres_load_tools
   postgres_check_required_extensions
   postgres_check_data_directory "$data_directory"
+  postgres_restore_purged_cluster "$project_root" "$data_directory"
   postgres_prepare_socket_directory "$socket_dir"
   postgres_initialize_cluster "$data_directory"
   postgres_ensure_cluster_include "$data_directory"
@@ -1088,6 +1121,9 @@ werksfeer_service_postgres_start() {
 }
 
 werksfeer_service_postgres_prepare() {
+  # Setup rebuilds a purged cluster itself and seeds a fresh one when it has
+  # no snapshot or template, so the worktree no longer counts as purged.
+  rm -f "$(postgres_purge_marker "$1")"
   werksfeer_service_postgres_start "$1"
 }
 
@@ -1191,6 +1227,7 @@ werksfeer_service_postgres_purge() {
 
   log_info "Removing PostgreSQL data directory $data_directory"
   rm -rf -- "$data_directory"
+  : > "$(postgres_purge_marker "$project_root")"
 }
 
 werksfeer_service_postgres_status() {
