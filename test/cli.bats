@@ -893,6 +893,55 @@ EOF_CONFIG
   [ -f "${WORKTREE_TWO}/.pg_data/PG_VERSION" ]
 }
 
+@test "purge-idle purges only the worktrees that were not used recently" {
+  mkdir -p "${MAIN_REPO}/_build" "${WORKTREE_ONE}/_build" "${WORKTREE_TWO}/_build"
+  mkdir -p "${XDG_DATA_HOME}/werksfeer"
+  printf '%s\tone\t4001\t1\t6379\n' "$MAIN_REPO" > "${XDG_DATA_HOME}/werksfeer/allocations"
+  one_git_dir="$(git -C "$WORKTREE_ONE" rev-parse --git-dir)"
+  touch -t 202001010000 "${one_git_dir}/logs/HEAD" "${one_git_dir}/index"
+
+  run bash -c "cd \"$MAIN_REPO\" && \"$WERKSFEER\" --purge-idle 7"
+  [ "$status" -eq 0 ]
+  [ ! -e "${WORKTREE_ONE}/_build" ]
+  [ -d "${WORKTREE_TWO}/_build" ]
+  [ -d "${MAIN_REPO}/_build" ]
+  [[ "$output" == *"Keeping two: used in the last 7 days"* ]]
+  # Unlike a cleanup, the idle worktree keeps its port.
+  grep -q "one" "${XDG_DATA_HOME}/werksfeer/allocations"
+
+  # The worktree the command runs from is in use, and so is one with a running cluster.
+  mkdir -p "${WORKTREE_ONE}/_build" "${WORKTREE_ONE}/.pg_data"
+  : > "${WORKTREE_ONE}/.pg_data/postmaster.pid"
+  run bash -c "cd \"$WORKTREE_TWO\" && \"$WERKSFEER\" --purge-idle 0"
+  [ "$status" -eq 0 ]
+  [ -d "${WORKTREE_ONE}/_build" ]
+  [ -d "${WORKTREE_TWO}/_build" ]
+  [[ "$output" == *"Keeping one: its PostgreSQL cluster is running"* ]]
+  rm -rf "${WORKTREE_ONE}/.pg_data"
+
+  run bash -c "cd \"$MAIN_REPO\" && \"$WERKSFEER\" --purge-idle soon"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--purge-idle takes a number of days"* ]]
+}
+
+@test "purge without cleanup refuses the main checkout and a running cluster" {
+  command -v pg_config >/dev/null 2>&1 || skip "PostgreSQL is not installed"
+  mkdir -p "${MAIN_REPO}/_build"
+
+  run bash -c "cd \"$MAIN_REPO\" && \"$WERKSFEER\" --purge"
+  [ "$status" -eq 1 ]
+  [ -d "${MAIN_REPO}/_build" ]
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" services start && \"$WERKSFEER\" --purge"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"its PostgreSQL cluster is still running"* ]]
+  [ -f "${WORKTREE_ONE}/.pg_data/PG_VERSION" ]
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" services stop && \"$WERKSFEER\" --purge"
+  [ "$status" -eq 0 ]
+  [ ! -e "${WORKTREE_ONE}/.pg_data" ]
+}
+
 @test "exact clean revisions reuse isolated worktree caches" {
   mkdir -p \
     "${MAIN_REPO}/_build/dev/lib/example/.mix" \
