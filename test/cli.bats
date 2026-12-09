@@ -846,6 +846,53 @@ EOF_CONFIG
   [ -s "${XDG_DATA_HOME}/werksfeer/allocations" ]
 }
 
+@test "a purged worktree gets its database back from the pinned snapshot when it is reopened" {
+  command -v pg_config >/dev/null 2>&1 || skip "PostgreSQL is not installed"
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" services start && psql -h \"\$(\"$WERKSFEER\" postgres socket-dir)\" -U postgres -qd postgres -c 'CREATE DATABASE example_dev' && \"$WERKSFEER\" postgres snapshot"
+  [ "$status" -eq 0 ]
+
+  run bash -c "cd \"$WORKTREE_TWO\" && \"$WERKSFEER\" && \"$WERKSFEER\" --cleanup --purge"
+  [ "$status" -eq 0 ]
+  [ ! -e "${WORKTREE_TWO}/.pg_data" ]
+
+  run bash -c "cd \"$WORKTREE_TWO\" && \"$WERKSFEER\" services start"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Hydrating PostgreSQL from pinned snapshot"* ]]
+  [[ "$output" == *"Restored the purged database. Run 'werksfeer'"* ]]
+  run bash -c "cd \"$WORKTREE_TWO\" && \"$WERKSFEER\" postgres database-exists example_dev"
+  [ "$status" -eq 0 ]
+
+  # The restore is reported once; a later start is an ordinary start.
+  run bash -c "cd \"$WORKTREE_TWO\" && \"$WERKSFEER\" services stop && \"$WERKSFEER\" services start"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"Restored the purged database"* ]]
+}
+
+@test "a purged worktree without a snapshot or template asks for setup instead of starting empty" {
+  command -v pg_config >/dev/null 2>&1 || skip "PostgreSQL is not installed"
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" services start && \"$WERKSFEER\" --cleanup --purge"
+  [ "$status" -eq 0 ]
+  [ ! -e "${WORKTREE_ONE}/.pg_data" ]
+
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" exec true"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"This worktree was purged and there is no pinned snapshot or cached template"* ]]
+  [[ "$output" == *"Run 'werksfeer' in this worktree to set it up again"* ]]
+  [ ! -e "${WORKTREE_ONE}/.pg_data" ]
+
+  # Setup builds a fresh cluster, after which starting works as usual.
+  run bash -c "cd \"$WORKTREE_ONE\" && \"$WERKSFEER\" && \"$WERKSFEER\" services stop && \"$WERKSFEER\" services start"
+  [ "$status" -eq 0 ]
+  [ -f "${WORKTREE_ONE}/.pg_data/PG_VERSION" ]
+
+  # A worktree that was never purged still starts with an empty cluster.
+  run bash -c "cd \"$WORKTREE_TWO\" && \"$WERKSFEER\" services start"
+  [ "$status" -eq 0 ]
+  [ -f "${WORKTREE_TWO}/.pg_data/PG_VERSION" ]
+}
+
 @test "exact clean revisions reuse isolated worktree caches" {
   mkdir -p \
     "${MAIN_REPO}/_build/dev/lib/example/.mix" \
